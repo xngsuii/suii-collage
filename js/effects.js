@@ -9,12 +9,12 @@
 export const EFFECTS = [
   { id: 'none',   label: '없음' },
   { id: 'mono',   label: '흑백' },
-  { id: 'sepia',  label: '세피아' },
   { id: 'warm',   label: '웜' },
   { id: 'cool',   label: '쿨' },
   { id: 'pixel',  label: '픽셀화' },
   { id: 'chroma', label: '색수차' },
   { id: 'half',   label: '하프톤' },
+  { id: 'crt',    label: 'CRT' },
 ];
 
 /* 처음 골랐을 때 이름값을 하도록 강도를 꽤 높게 잡아 둔다.
@@ -22,14 +22,17 @@ export const EFFECTS = [
    강도는 효과마다 따로 기억한다 — 흑백을 0.1 로 두고 웜을 0.5 로 올린 뒤
    다시 흑백을 누르면 0.1 로 돌아온다. */
 const DEFAULT_AMOUNT = 0.8;
+const CRT_CURVE = 0.4;
 
 /* amounts  — 효과별 강도. 픽셀화·하프톤에서는 칸 크기 노릇을 한다.
    dot       — 하프톤 점 굵기
+   curve     — CRT 화면이 휘는 정도
    brightness·contrast — 효과와 상관없이 늘 걸리는 밝기·대비 보정 */
 export const newFx = () => ({
   mode: 'none',
   amounts: Object.fromEntries(EFFECTS.filter((e) => e.id !== 'none').map((e) => [e.id, DEFAULT_AMOUNT])),
   dot: 1,
+  curve: CRT_CURVE,
   brightness: 0,
   contrast: 0,
   grain: 0,
@@ -57,7 +60,7 @@ const sizeLimit = () => (fullRes ? EXPORT_MAX : PREVIEW_MAX);
 export function filtered(owner, img, fx) {
   if (!hasEffect(fx) || !img.width) return img;
 
-  const key = `${fx.mode}|${amountOf(fx)}|${fx.dot}|${fx.brightness}|${fx.contrast}|${fx.grain}|${sizeLimit()}`;
+  const key = `${fx.mode}|${amountOf(fx)}|${fx.dot}|${fx.curve}|${fx.brightness}|${fx.contrast}|${fx.grain}|${sizeLimit()}`;
   if (owner._fxImg === img && owner._fxKey === key && owner._fxCanvas) return owner._fxCanvas;
 
   // 캔버스를 매번 새로 만들면 슬라이더를 끄는 동안 쓰레기가 쌓인다. 하나를 계속 쓴다.
@@ -111,6 +114,10 @@ function bake(img, fx, w, h, canvas) {
 
   if (fx.mode === 'chroma') {
     drawChroma(ctx, img, w, h, a, adjust);
+  } else if (fx.mode === 'crt') {
+    // 브라운관은 색이 살짝 번지므로 색수차를 조금 섞고 그 위에 화면 결을 얹는다.
+    drawChroma(ctx, img, w, h, a * 0.35, [adjust, cssFilter('crt', a)].filter(Boolean).join(' '));
+    crt(ctx, w, h, a, fx.curve ?? CRT_CURVE);
   } else {
     ctx.filter = [adjust, cssFilter(fx.mode, a)].filter(Boolean).join(' ') || 'none';
     ctx.drawImage(img, 0, 0, w, h);
@@ -142,7 +149,7 @@ function adjustFilter(fx) {
 
 function cssFilter(mode, a) {
   if (mode === 'mono') return `grayscale(${a})`;
-  if (mode === 'sepia') return `sepia(${a})`;
+  if (mode === 'crt') return `brightness(${1 + a * 0.06}) saturate(${1 - a * 0.12}) contrast(${1 - a * 0.1})`;
   if (mode === 'warm') return `saturate(${1 + a * 0.35}) contrast(${1 + a * 0.06})`;
   if (mode === 'cool') return `saturate(${1 - a * 0.15}) hue-rotate(${-a * 10}deg)`;
   return '';
@@ -307,6 +314,238 @@ function channel(img, w, h, color, slot, adjust = '') {
   c.drawImage(img, 0, 0, w, h);
   c.globalCompositeOperation = 'source-over';
   return canvas;
+}
+
+/* CRT 모니터 — 오래된 화면을 녹화한 듯 화질이 뭉개진 느낌을 낸다.
+   휘어진 화면 → 해상도 열화 → 가로 번짐 · 바랜 색 → 얼룩 노이즈 → 주사선
+   → 가장자리 어둠 → 잡음 순으로 얹는다.
+   길이는 모두 '구운 판의 짧은 변 대비' 로 잡아 미리보기와 내보낸 결과가 같다. */
+const crtBend = document.createElement('canvas');
+const crtLow = document.createElement('canvas');
+const crtChroma = document.createElement('canvas');
+
+/* 볼록한 브라운관 화면 — 가운데에서 멀수록 바깥 쪽을 끌어와 그리는 방사형 왜곡.
+   네 변이 둥글게 부풀고 모서리도 둥글게 말리며, 화면 밖은 검은 테로 남는다.
+   픽셀마다 계산하지만 판을 한 번 읽고 한 번 쓰므로 구울 때 한 번이면 충분히 빠르다. */
+const crtBendCtx = crtBend.getContext('2d', { willReadFrequently: true });
+
+function bend(ctx, w, h, curve) {
+  const k = curve * 0.28;                  // 왜곡 1 이면 모서리가 꽤 크게 말린다
+  const rc = 0.04 + curve * 0.16;          // 모서리 둥글기(짧은 변 대비)
+
+  crtBend.width = w;
+  crtBend.height = h;
+  crtBendCtx.drawImage(ctx.canvas, 0, 0);
+  const src = new Uint32Array(crtBendCtx.getImageData(0, 0, w, h).data.buffer);
+  const outData = crtBendCtx.createImageData(w, h);
+  const out = new Uint32Array(outData.data.buffer);
+
+  // 가로세로 비율을 맞춰야 휘는 정도가 위아래 · 좌우로 같다.
+  const d = Math.max(w, h);
+  const sx = w / d;
+  const sy = h / d;
+  const feather = 2.5 / Math.min(w, h);     // 테두리 계단을 2~3 px 로 부드럽게
+  const black = 0xff000000;
+  const ar = h / w;
+  // 짧은 변 쪽 가운데가 화면 끝에 딱 닿도록 맞춰, 검은 테가 모서리 위주로만 남게 한다.
+  const s0 = Math.min(sx, sy);
+  const norm = 1 + k * s0 * s0;
+
+  for (let y = 0; y < h; y++) {
+    const ny = ((y + 0.5) / h) * 2 - 1;
+    const py = ny * sy;
+    for (let x = 0; x < w; x++) {
+      const nx = ((x + 0.5) / w) * 2 - 1;
+      const px = nx * sx;
+      const f = (1 + k * (px * px + py * py)) / norm;
+      const ux = nx * f;                    // 끌어올 자리(-1 ~ 1 이 화면 안)
+      const uy = ny * f;
+      const o = y * w + x;
+
+      // 둥근 모서리 사각형까지의 거리 — 짧은 변 기준 좌표로 잰다.
+      const qx = Math.abs(ux) * (ar < 1 ? 1 / ar : 1) - ((ar < 1 ? 1 / ar : 1) - rc);
+      const qy = Math.abs(uy) * (ar > 1 ? ar : 1) - ((ar > 1 ? ar : 1) - rc);
+      const ex = Math.max(qx, 0);
+      const ey = Math.max(qy, 0);
+      const dist = Math.hypot(ex, ey) + Math.min(Math.max(qx, qy), 0) - rc;
+      if (dist >= feather) { out[o] = black; continue; }
+
+      const sxp = Math.min(w - 1, Math.max(0, ((ux + 1) / 2) * w | 0));
+      const syp = Math.min(h - 1, Math.max(0, ((uy + 1) / 2) * h | 0));
+      const c = src[syp * w + sxp];
+      if (dist <= -feather) { out[o] = c; continue; }
+
+      // 테두리 근처는 검은색과 섞어 가장자리를 매끈하게 한다.
+      const t = (feather - dist) / (2 * feather);
+      const r = (c & 0xff) * t;
+      const g = ((c >> 8) & 0xff) * t;
+      const bl = ((c >> 16) & 0xff) * t;
+      out[o] = black | (bl << 16) | (g << 8) | r;
+    }
+  }
+
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.putImageData(outData, 0, 0);
+  ctx.restore();
+}
+
+/* 펄린 노이즈 — 부드럽게 일렁이는 얼룩. 작은 판에 몇 겹(옥타브) 쌓아 두고
+   부드럽게 늘려 쓰므로 빠르다. 씨앗을 고정해 미리보기와 내보낸 결과가 같다. */
+const perlinCanvas = document.createElement('canvas');
+const PERM = (() => {
+  const p = Array.from({ length: 256 }, (_, i) => i);
+  let seed = 1337;
+  for (let i = 255; i > 0; i--) {
+    seed = (seed * 16807) % 2147483647;
+    const j = seed % (i + 1);
+    [p[i], p[j]] = [p[j], p[i]];
+  }
+  return p.concat(p);
+})();
+
+const fade = (t) => t * t * t * (t * (t * 6 - 15) + 10);
+function grad(hash, x, y) {
+  const g = hash & 7;
+  const u = g < 4 ? x : y;
+  const v = g < 4 ? y : x;
+  return ((g & 1) ? -u : u) + ((g & 2) ? -2 * v : 2 * v);
+}
+function perlin2(x, y) {
+  const xi = Math.floor(x) & 255;
+  const yi = Math.floor(y) & 255;
+  const xf = x - Math.floor(x);
+  const yf = y - Math.floor(y);
+  const u = fade(xf);
+  const v = fade(yf);
+  const aa = PERM[PERM[xi] + yi];
+  const ab = PERM[PERM[xi] + yi + 1];
+  const ba = PERM[PERM[xi + 1] + yi];
+  const bb = PERM[PERM[xi + 1] + yi + 1];
+  const x1 = grad(aa, xf, yf) + u * (grad(ba, xf - 1, yf) - grad(aa, xf, yf));
+  const x2 = grad(ab, xf, yf - 1) + u * (grad(bb, xf - 1, yf - 1) - grad(ab, xf, yf - 1));
+  return (x1 + v * (x2 - x1)) / 2;   // 대략 -1 ~ 1
+}
+
+function perlinLayer(w, h) {
+  const nw = 200;
+  const nh = Math.max(1, Math.round(nw * (h / w)));
+  perlinCanvas.width = nw;
+  perlinCanvas.height = nh;
+  const c = perlinCanvas.getContext('2d');
+  const d = c.createImageData(nw, nh);
+  const base = 6 / nw;                 // 짧지 않은 변에 큰 얼룩이 6개쯤
+  for (let y = 0; y < nh; y++) {
+    for (let x = 0; x < nw; x++) {
+      let n = 0;
+      let amp = 1;
+      let f = base;
+      for (let o = 0; o < 4; o++) {
+        n += perlin2(x * f, y * f) * amp;
+        amp *= 0.5;
+        f *= 2;
+      }
+      const v = Math.max(0, Math.min(255, 128 + n * 150));
+      const i = (y * nw + x) * 4;
+      d.data[i] = v;
+      d.data[i + 1] = v;
+      d.data[i + 2] = v;
+      d.data[i + 3] = 255;
+    }
+  }
+  c.putImageData(d, 0, 0);
+  return perlinCanvas;
+}
+
+function crt(ctx, w, h, a, curve) {
+  const unit = Math.min(w, h);
+  const pitch = Math.max(3, unit / 240);   // 주사선 한 줄의 높이
+
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+
+  // 1. 해상도 열화 — 저해상도로 찍은 화면을 그대로 키운 것처럼 만든다.
+  //    (1) 밝기 정보: 작게 줄였다가 보간 없이 키워 네모난 픽셀 계단이 보이게 한다.
+  //    (2) 색 정보: 실제 영상 압축처럼 색은 밝기보다 훨씬 거칠게 저장되므로
+  //        더 작게 줄인 판을 부드럽게 키워 '색' 으로만 덮는다 → 색이 윤곽 밖으로 번진다.
+  const block = Math.max(1, unit * (0.0015 + a * 0.0045));   // 한 픽셀 칸 크기
+  const lw = Math.max(1, Math.round(w / block));
+  const lh = Math.max(1, Math.round(h / block));
+  crtLow.width = lw;
+  crtLow.height = lh;
+  const l = crtLow.getContext('2d');
+  l.imageSmoothingEnabled = true;
+  l.imageSmoothingQuality = 'medium';
+  l.drawImage(ctx.canvas, 0, 0, lw, lh);
+
+  const cw = Math.max(1, Math.round(lw / 3));
+  const chh = Math.max(1, Math.round(lh / 2));
+  crtChroma.width = cw;
+  crtChroma.height = chh;
+  crtChroma.getContext('2d').drawImage(crtLow, 0, 0, cw, chh);
+
+  ctx.globalCompositeOperation = 'copy';
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(crtLow, 0, 0, w, h);
+
+  ctx.globalCompositeOperation = 'color';
+  ctx.globalAlpha = Math.min(1, a * 0.9);
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(crtChroma, 0, 0, w, h);
+
+  // 2. 가로 번짐 — 녹화 화면처럼 오른쪽으로 잔상이 끌린다. 잔상도 픽셀 칸을 유지한다.
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.imageSmoothingEnabled = false;
+  const smear = Math.max(block, unit * 0.004 * a);
+  [[1, 0.22], [2, 0.12], [3.5, 0.06]].forEach(([d, al]) => {
+    ctx.globalAlpha = al * a;
+    ctx.drawImage(crtLow, Math.round(smear * d), 0, w, h);
+  });
+  ctx.imageSmoothingEnabled = true;
+
+  // 3. 바랜 색 — 검은색을 회색으로 띄운다.
+  ctx.globalCompositeOperation = 'screen';
+  ctx.globalAlpha = a * 0.22;
+  ctx.fillStyle = '#5a5560';
+  ctx.fillRect(0, 0, w, h);
+
+  // 4. 펄린 노이즈 — 화면 밝기가 군데군데 일렁이는 얼룩.
+  ctx.globalCompositeOperation = 'overlay';
+  ctx.globalAlpha = a * 0.45;
+  ctx.drawImage(perlinLayer(w, h), 0, 0, w, h);
+
+  // 5. 주사선 — 얇은 어두운 줄과 그 아래 옅게 밝은 줄을 번갈아 둔다.
+  const dark = new Path2D();
+  const lite = new Path2D();
+  for (let y = 0; y < h; y += pitch) {
+    dark.rect(0, y + pitch * 0.55, w, pitch * 0.3);
+    lite.rect(0, y + pitch * 0.1, w, pitch * 0.2);
+  }
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = a * 0.45;
+  ctx.fillStyle = '#000000';
+  ctx.fill(dark);
+  ctx.globalCompositeOperation = 'screen';
+  ctx.globalAlpha = a * 0.12;
+  ctx.fillStyle = '#ffffff';
+  ctx.fill(lite);
+
+  // 6. 가장자리 어둠 — 화면 둘레가 은은하게 가라앉는다.
+  const r = Math.hypot(w, h) / 2;
+  const v = ctx.createRadialGradient(w / 2, h / 2, r * 0.45, w / 2, h / 2, r);
+  v.addColorStop(0, 'rgba(0,0,0,0)');
+  v.addColorStop(1, 'rgba(0,0,0,0.85)');
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = a * 0.7;
+  ctx.fillStyle = v;
+  ctx.fillRect(0, 0, w, h);
+  ctx.restore();
+
+  // 7. 잡음 — 녹화 화면의 자글거림.
+  grain(ctx, w, h, a * 0.45);
+
+  // 8. 휘어진 화면 — 마지막에 휘어야 주사선까지 함께 휘고 검은 테가 깔끔하게 남는다.
+  bend(ctx, w, h, Math.max(0, Math.min(1, curve)));
 }
 
 /* 필름 그레인 — 회색 잡음 타일을 overlay 로 덮는다.

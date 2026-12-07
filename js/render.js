@@ -275,28 +275,43 @@ function drawSticker(layer) {
   const x = -w / 2;
   const y = -h / 2;
 
-  if (layer.shadow.show) applyShadow(actx, layer.shadow);
+  const body = filtered(layer, layer.img, ownFx(layer));
+  const outlined = layer.outline.show && layer.outline.width > 0;
 
-  if (layer.outline.show && layer.outline.width > 0) {
-    const sil = silhouette(layer.img, w, h, layer.outline.width, layer.outline.color);
+  // 그림자가 없고 아웃라인도 없으면 바로 그린다.
+  if (!layer.shadow.show && !outlined) {
+    actx.drawImage(body, x, y, w, h);
+    actx.restore();
+    return;
+  }
+
+  // 아웃라인과 몸통을 한 판에 먼저 합친 뒤, 그 판을 한 번만 그림자와 함께 찍는다.
+  // 아웃라인 조각마다 그림자를 내면 얼룩이 지고, 그림자가 아웃라인 안쪽에도 비친다.
+  const ow = outlined ? layer.outline.width : 0;
+  const pad = Math.ceil(ow) + 2;
+  stickerCanvas.width = Math.ceil(w) + pad * 2;
+  stickerCanvas.height = Math.ceil(h) + pad * 2;
+  const s = stickerCanvas.getContext('2d');
+  s.clearRect(0, 0, stickerCanvas.width, stickerCanvas.height);
+
+  if (outlined) {
+    const sil = silhouette(layer.img, w, h, ow, layer.outline.color);
     const steps = 32;
     for (let i = 0; i < steps; i++) {
       const a = (i / steps) * Math.PI * 2;
-      actx.drawImage(
-        sil.canvas,
-        x - sil.pad + Math.cos(a) * layer.outline.width,
-        y - sil.pad + Math.sin(a) * layer.outline.width,
-      );
+      s.drawImage(sil.canvas, pad - sil.pad + Math.cos(a) * ow, pad - sil.pad + Math.sin(a) * ow);
     }
   }
+  // 아웃라인은 원본 알파를 따라야 하므로 원본으로 만들고, 몸통만 효과를 먹인다.
+  s.drawImage(body, pad, pad, w, h);
 
-  actx.shadowColor = 'transparent';
-  // 아웃라인은 원본 알파를 따라야 하므로 위에서 원본을 쓰고, 몸통만 효과를 먹인다.
-  actx.drawImage(filtered(layer, layer.img, ownFx(layer)), x, y, w, h);
+  if (layer.shadow.show) applyShadow(actx, layer.shadow);
+  actx.drawImage(stickerCanvas, x - pad, y - pad);
   actx.restore();
 }
 
 const silCanvas = document.createElement('canvas');
+const stickerCanvas = document.createElement('canvas');
 
 function silhouette(img, w, h, width, color) {
   const pad = Math.ceil(width) + 2;

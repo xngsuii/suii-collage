@@ -658,6 +658,7 @@ function effectControls(fx, prefix) {
     ${fx.mode === 'none' ? '' : slider(AMOUNT_LABEL[fx.mode] || '강도',
       `${prefix}.amounts.${fx.mode}`, fx.amounts[fx.mode], 0, 1, 0.01)}
     ${fx.mode === 'half' ? slider('점 굵기', `${prefix}.dot`, fx.dot, 0.2, 1.6, 0.01) : ''}
+    ${fx.mode === 'crt' ? slider('왜곡', `${prefix}.curve`, fx.curve ?? 0.4, 0, 1, 0.01) : ''}
     ${slider('밝기', `${prefix}.brightness`, fx.brightness, -1, 1, 0.01)}
     ${slider('대비', `${prefix}.contrast`, fx.contrast, -1, 1, 0.01)}
     ${slider('필름 그레인', `${prefix}.grain`, fx.grain, 0, 1, 0.01)}`;
